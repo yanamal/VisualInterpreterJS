@@ -80,11 +80,11 @@ moveSquare(250);
 
             interpretCode(codeElem, parsed.ast, 300, false, interpreterInit).then((result) => {
                 const fullTrace = result.executionTrace;
-                const fullSlider = createTraceSlider(fullTrace, codeElem);
+                const fullSlider = createTraceSlider(fullTrace, result.visualInterpreter);
                 document.getElementById('slider-container').appendChild(fullSlider);
 
                 const condensedTrace = fullTrace.filter(getTraceStepFilter());
-                const condensedSlider = createTraceSlider(condensedTrace, codeElem);
+                const condensedSlider = createTraceSlider(condensedTrace, result.visualInterpreter);
                 document.getElementById('slider-container').appendChild(condensedSlider);
             });
         }

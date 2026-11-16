@@ -64,8 +64,8 @@ for (var i = 0; i < nodes.length; i++) {
 
                     // Create the trace slider
                     let condensed_trace = interpret_result.executionTrace.filter(getTraceStepFilter())
-                    const condensedSlider = createTraceSlider(condensed_trace, replace_result.codeElem);
-                    // const fullSlider = createTraceSlider(interpret_result.executionTrace, replace_result.codeElem);
+                    const condensedSlider = createTraceSlider(condensed_trace, interpret_result.visualInterpreter);
+                    // const fullSlider = createTraceSlider(interpret_result.executionTrace, interpret_result.visualInterpreter);
 
                     // Add it to the DOM
                     replace_result.codeElem.parentElement.parentElement.appendChild(condensedSlider);

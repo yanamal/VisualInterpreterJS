@@ -34,6 +34,10 @@
         Re-running the definitions redefines the functions (and also re-runs <code>var visits = 0</code>).
         Sliders from older calls can't animate the old definitions any more, because those nodes are gone.
     </p>
+    <p>
+        All the calls' sliders show the same interpreter, so only one of them controls what the code shows at a time:
+        moving a slider dims the others (they no longer match what is shown), and sliders can't be moved while code is running.
+    </p>
     <div class="columns">
         <div class="column">
             <h2>Definitions</h2>
@@ -89,6 +93,7 @@ function shout(text) {
         }
 
         async function runCall() {
+            const vi = visualInterpreter; // (in case the interpreter is reset while this call is in progress)
             const entry = document.createElement('div');
             entry.className = 'log-entry';
             entry.innerHTML = '<pre></pre><div class="log-result"></div>';
@@ -100,7 +105,7 @@ function shout(text) {
             await animateParse(callViz.children[0]);
             if (!parsed.parse_success) return;
 
-            const result = await visualInterpreter.run(parsed, { animTime: 300 });
+            const result = await vi.run(parsed, { animTime: 300 });
 
             const resultElem = entry.querySelector('.log-result');
             if (result.exception) {
@@ -109,7 +114,7 @@ function shout(text) {
             } else {
                 resultElem.textContent = '→ ' + formatInterpreterValue(result.value);
             }
-            entry.appendChild(createTraceSlider(result.executionTrace.filter(getTraceStepFilter())));
+            entry.appendChild(createTraceSlider(result.executionTrace.filter(getTraceStepFilter()), vi));
         }
 
         function toggleDefinitions() {

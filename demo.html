@@ -71,13 +71,13 @@ for(var i=0; i<1; i++){
             interpretCode(codeElem, parsed.ast).then((interpret_result) => {
                 // Create a trace slider element that controls which step in the execution strace is shown in the visualization contained in codeElem
                 const fullTrace = interpret_result.executionTrace;
-                const fullSlider = createTraceSlider(fullTrace, codeElem);
+                const fullSlider = createTraceSlider(fullTrace, interpret_result.visualInterpreter);
                 document.getElementById('slider-container').appendChild(fullSlider)
 
                 // The full trace slider can be too detailed to be useful. It's also possible to simply filter out certain steps and create a slider based on a "condensed" trace.
                 // getTraceStepFilter() creates a reasonable default for filtering the trace slider.
                 const condensedTrace = fullTrace.filter(getTraceStepFilter());
-                const condensedSlider = createTraceSlider(condensedTrace, codeElem);
+                const condensedSlider = createTraceSlider(condensedTrace, interpret_result.visualInterpreter);
                 document.getElementById('slider-container').appendChild(condensedSlider)
             })
         }

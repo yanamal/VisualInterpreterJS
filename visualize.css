@@ -167,6 +167,11 @@
     margin: 10px 0;
 }
 
+/* The code is currently showing some other state of the same interpreter (from another slider, or a run) */
+.trace-slider-container.stale .trace-slider-wrapper {
+    opacity: 0.35;
+}
+
 .trace-slider-controls {
     display: flex;
     align-items: center;
