@@ -214,6 +214,7 @@ function parseIntoHTML(code) {
         // Generate the nested HTML
         let html = buildNestedHTML(code, ast);
         return {
+            code: code,
             ast: ast,
             html: html,
             parse_success: true,
@@ -239,6 +240,7 @@ function parseIntoHTML(code) {
         let html = buildNestedHTML(code, ast, errorInfo);
 
         return {
+            code: code,
             ast: ast,
             html: html,
             parse_success: false,
@@ -250,11 +252,19 @@ function parseIntoHTML(code) {
 // Play an animation for 'activating' a specific AST node within a marked-up piece of code.
 // if activate is false, play the animation backwards (i.e. deactivating).
 function animateNode(nodeEl, duration=300, activate=true, activeClass='parsing') {
+    const keyframes = [
+        { top: '0px', left: '0px', zIndex: '0'},
+        { top: `-3px`, left: `7px`, zIndex: '1'}  // translate diagonally to give the illusion of raising up; also increase z-index to be above sibling nodes (that are not active/animated)
+    ];
+    if(!activate) {
+        // Deactivating: play the same animation backwards.
+        // (Reversed keyframes rather than animation.reverse(): with reverse() followed by play(), Chrome would intermittently
+        //  leave the animation "finished" but with its time running past 0 and its finished promise never resolving,
+        //  which hung any interpreting run that was waiting on it.)
+        keyframes.reverse();
+    }
     const animation = new Animation(
-        new KeyframeEffect(nodeEl, [
-            { top: '0px', left: '0px', zIndex: '0'},
-            { top: `-3px`, left: `7px`, zIndex: '1'}  // translate diagonally to give the illusion of raising up; also increase z-index to be above sibling nodes (that are not active/animated)
-        ], {
+        new KeyframeEffect(nodeEl, keyframes, {
             duration: duration,
             easing: 'linear',
             fill: 'both'
@@ -265,7 +275,6 @@ function animateNode(nodeEl, duration=300, activate=true, activeClass='parsing')
         nodeEl.classList.add(activeClass);
     }
     else {
-        animation.reverse();
         animation.finished.then(function() {
             nodeEl.classList.remove(activeClass); // remove class *after* node animation has reversed
         })
@@ -573,45 +582,134 @@ function replace_with_parsed(elem, code) {
     }
 }
 
-// interpret the previously parsed code associated with codeElem and codeAst
+/**
+ * A persistent interpreter: each call to run() appends another parsed snippet to the same underlying
+ * JS-Interpreter instance and runs it, so state (global variables, function definitions, etc.) carries over between runs.
+ * Each run() returns its own execution trace. A trace may refer to nodes from any previously-run snippet
+ * (e.g. running a call snippet steps into the body of a function defined by an earlier snippet).
+ *
+ * "Resetting" means creating a new VisualInterpreter. Redefining a function means running a snippet with a new
+ * declaration of it (which overwrites the global binding).
+ */
+class VisualInterpreter {
+    // initFunc: optional JS-Interpreter init function (sets up the environment the interpreted code can interact with)
+    constructor(initFunc=null) {
+        this.interpreter = new window.Interpreter('', initFunc); // empty program; all code is appended by run()
+        this.nodeIndex = new Map(); // uuid -> { node, snippet } for every node of every snippet that was run
+        this._queue = Promise.resolve();
+    }
+
+    /**
+     * Append a parsed snippet (a parseIntoHTML result) to the interpreter and run it.
+     * Runs are queued: a run never starts until the previous one has finished.
+     * opts:
+     *  - animTime: animation time per step (ms); 0 = don't animate at all.
+     *      Nodes that are not visible on the page are never animated (see animateInterpreterState).
+     *  - accelerate: gradually speed up the animation as the run goes on
+     *  - root: element within which to look for the visualized nodes (by uuid). Defaults to the whole document.
+     * Resolves to { executionTrace, exception, value }:
+     *  - exception: the runtime exception that ended the run (also recorded in the last trace step), or null
+     *  - value: the value of the last expression statement that was run (e.g. a function call's return value)
+     */
+    run(snippet, opts={}) {
+        const result = this._queue.then(() => this._run(snippet, opts));
+        // The caller gets any rejection via `result`; the queue itself keeps going so that one failed run
+        // doesn't make every later run reject with the same old error.
+        this._queue = result.catch(() => {});
+        return result;
+    }
+
+    async _run(snippet, { animTime=300, accelerate=false, root=document }={}) {
+        if (!snippet.parse_success) {
+            throw Error('VisualInterpreter: cannot run a snippet that failed to parse');
+        }
+        indexASTNodes(snippet.ast, snippet, this.nodeIndex);
+
+        const interpreter = this.interpreter;
+        interpreter.value = undefined; // otherwise a run without expression statements would "return" the previous run's value
+        interpreter.appendCode(snippet.ast);
+
+        const view = createTraceView(root);
+        const executionTrace = [];
+        let exception = null;
+
+        // Run code step-by-step using stepAndTrace, collect sequence of step traces
+        let continueExecution = true;
+        while(continueExecution) {
+            let stepResult = await stepAndTrace(interpreter, view, animTime);
+            executionTrace.push(stepResult);
+            exception = stepResult.exception;
+
+            // Check if the last step was actually executed
+            continueExecution = stepResult.step_executed && !exception;
+            if(accelerate && animTime > 1) {
+                animTime = Math.max(animTime-1, 1)
+            }
+        }
+
+        if (exception) {
+            // Abandon whatever is left of this run, so that it doesn't resume at the start of the next run:
+            // - JS-Interpreter leaves any not-yet-run statements of this snippet in the root Program body
+            // - if the exception came from somewhere other than the interpreted code's own throw/unwind mechanism
+            //   (e.g. a native function threw), the state stack may also be left mid-evaluation.
+            const rootState = interpreter.stateStack[0];
+            rootState.node.body.length = 0;
+            rootState.done = true;
+            interpreter.stateStack.length = 1;
+        }
+
+        // Deactivate all nodes when interpreting animation is complete
+        if(animTime > 0) {
+            await clearTraceView(view, animTime);
+        }
+
+        return {
+            executionTrace: executionTrace,
+            exception: exception,
+            value: exception ? undefined : interpreter.pseudoToNative(interpreter.value)
+        };
+    }
+
+    // Look up a node (and the snippet it came from) by uuid, for any snippet that has been run in this interpreter
+    getNode(uuid) {
+        return this.nodeIndex.get(uuid);
+    }
+}
+
+// Add all AST nodes (anything with a uuid) under `node` to `index`, as uuid -> { node, snippet }
+function indexASTNodes(node, snippet, index) {
+    if (!node || typeof node !== 'object') {
+        return;
+    }
+    if (node.uuid) {
+        index.set(node.uuid, { node: node, snippet: snippet });
+    }
+    for (let key in node) {
+        if (node.hasOwnProperty(key) && key !== 'uuid') {
+            let value = node[key];
+            if (Array.isArray(value)) {
+                for (let i = 0; i < value.length; i++) {
+                    indexASTNodes(value[i], snippet, index);
+                }
+            } else if (value && typeof value === 'object') {
+                indexASTNodes(value, snippet, index);
+            }
+        }
+    }
+}
+
+// One-off version of VisualInterpreter.run(): interpret codeAst in a fresh interpreter, animating nodes found within codeElem.
 // If anim_time is > 0, animate the interpreting process as the interpreter runs.
 // optionally provide an init function for the interpeter (e.g. special set-up for the environment that the code being interpreted can interact with)
 async function interpretCode(codeElem, codeAst, anim_time=300, accelerate=false, interpreterInitFunc=null){
-    let interpreter = new window.Interpreter(codeAst, interpreterInitFunc);
-    let executionTrace = [];
-
-    // Run code step-by-step using stepAndTrace, collect sequence of step traces
-    let continueExecution = true;
-    while(continueExecution) {
-        let stepResult = await stepAndTrace(interpreter, codeElem, anim_time);
-        executionTrace.push(stepResult);
-
-        // Check if the last step was actually executed
-        continueExecution = stepResult.step_executed && !stepResult.exception;
-        if(accelerate && anim_time > 1) {
-            anim_time = Math.max(anim_time-1, 1)
-        }
-    }
-
-    // Deactivate all nodes when interpreting animation is complete
-    if(anim_time > 0 && codeElem) {
-        const allNodes = codeElem.querySelectorAll('.ast-node.interpreting');
-        const deactivationPromises = [];
-        for(let node of allNodes) {
-            node.classList.remove('top');
-            deactivationPromises.push(animateNode(node, anim_time, false, 'interpreting'));
-        }
-        await Promise.all(deactivationPromises);
-        // Remove any tooltips at the end
-        removeCodeTooltip(codeElem);
-    }
-
-    // return:
-    // - resulting execution trace
-    // - interpreter object
+    const visualInterpreter = new VisualInterpreter(interpreterInitFunc);
+    const result = await visualInterpreter.run(
+        { ast: codeAst, parse_success: true },
+        { animTime: anim_time, accelerate: accelerate, root: codeElem || document }
+    );
     return {
-        executionTrace: executionTrace,
-        interpreter: interpreter
+        executionTrace: result.executionTrace,
+        interpreter: visualInterpreter.interpreter
     };
 }
 
@@ -669,7 +767,7 @@ function getCloneOrDesc(value){
     }
 }
 
-// stepAndTrace runs exactly one step in the current interpreter, collect trace data, and animate the corresponding codeElem if animate is set to true.
+// stepAndTrace runs exactly one step in the current interpreter, collect trace data, and (if anim_time > 0) animate the step in the given trace view (see createTraceView).
 // The underlying interpreter (JS-interpreter) works in the following way:
 // At any time, there is a "state stack" corresponding to the nodes in the AST that are in the process of being evaluated.
 // Each node reprsented in this stack is at **some** stage in its own evaluation process, which is tracked by the corresponding state in the state stack.
@@ -700,7 +798,7 @@ function getCloneOrDesc(value){
 //  both literals evaluate to 2 and set the parent node's value to 2 at both stages.
 // We deal with this edge case by suppressing the value if the node that was just evaluated (e.g. BlockStatement) is not a type of node that's expected to produce a value.
 // Hopefully there aren't any exciting node types that only **sometimes** produce a value.
-function stepAndTrace(interpreter, codeElem=null, anim_time=300){
+function stepAndTrace(interpreter, view=null, anim_time=300){
     // If the interpreter is paused waiting for an async callback, poll until it resumes.
     // While paused, step() is a no-op that returns true, which would cause the execution
     // loop to spin recording duplicate identical steps. We wait here instead.
@@ -708,7 +806,7 @@ function stepAndTrace(interpreter, codeElem=null, anim_time=300){
         return new Promise(function(resolve) {
             function poll() {
                 if (!interpreter.paused_) {
-                    resolve(stepAndTrace(interpreter, codeElem, anim_time));
+                    resolve(stepAndTrace(interpreter, view, anim_time));
                 } else {
                     setTimeout(poll, 10);
                 }
@@ -805,8 +903,8 @@ function stepAndTrace(interpreter, codeElem=null, anim_time=300){
 
     //console.log(result);
 
-    if(anim_time > 0) {
-        return animateInterpreterState(result, codeElem, anim_time);
+    if(anim_time > 0 && view) {
+        return animateInterpreterState(result, view, anim_time);
     }
     else{
         return Promise.resolve(result);
@@ -846,85 +944,143 @@ function getTraceStepFilter(
     }
 }
 
-// Animate a change in the visualization inside codeElem from the current active interpreter state (if any) to the one described in stepResult
+/**
+ * A "trace view" tracks the visual state of one particular trace animation (a live run, or a trace slider):
+ * which node elements it currently has active / on top, and which code wrappers it has shown tooltips in.
+ * This lets several trace animations share the page (e.g. two interpreters running at once)
+ * without deactivating each other's nodes.
+ * root: element within which to look for visualized nodes (by uuid). Defaults to the whole document,
+ * since a single trace may touch several snippets that are displayed in different places.
+ */
+function createTraceView(root=document) {
+    return { root: root, active: new Set(), top: new Set(), wrappers: new Set() };
+}
+
+// All visualized elements for the AST node with this uuid (the same snippet may be displayed in more than one place)
+function findNodeElems(root, uuid) {
+    return root.querySelectorAll(`.ast-node[data-uuid="${uuid}"]`);
+}
+
+// Animation duration for a particular node element: nodes that aren't currently visible on the page are not animated.
+// (e.g. steps inside a function whose code is hidden happen instantly, while steps in the visible code that called it are animated)
+function durationFor(nodeEl, duration) {
+    return nodeEl.checkVisibility() ? duration : 0;
+}
+
+function removeViewTooltips(view) {
+    for (const wrapper of view.wrappers) {
+        removeCodeTooltip(wrapper);
+    }
+    view.wrappers.clear();
+}
+
+// Deactivate everything that this trace view currently has active (e.g. at the end of a run)
+function clearTraceView(view, duration=300) {
+    removeViewTooltips(view);
+    for (const nodeEl of view.top) {
+        nodeEl.classList.remove('top', 'side-effect', 'has-value');
+    }
+    view.top.clear();
+
+    const deactivationPromises = [];
+    for (const nodeEl of view.active) {
+        if (nodeEl.classList.contains('interpreting')) {
+            deactivationPromises.push(animateNode(nodeEl, durationFor(nodeEl, duration), false, 'interpreting'));
+        }
+    }
+    view.active.clear();
+    return Promise.all(deactivationPromises);
+}
+
+// Animate a change in the visualization tracked by `view` (see createTraceView), from its current active interpreter state (if any)
+// to the one described in stepResult
 // TODO: try to figure out a way to adjust tooltip position as node moves (or at least after it moves); but ideally still show tooltip even at the beginning?
-function animateInterpreterState(stepResult, codeElem, duration=300){
+function animateInterpreterState(stepResult, view, duration=300){
     console.log(stepResult)
     const { activeNode, producedValue, preStepStack, exception } = stepResult;
 
+    // Remove any tooltips from previous steps first
+    removeViewTooltips(view);
+
     // See comments before stepAndTrace for why we are using preStepStack coupled with producedValue to represent what happened in a particular step
-    const newActiveUUIDs = new Set(preStepStack.map(state => state.uuid));
+    const newActive = new Set();
+    for (const state of preStepStack) {
+        // Nodes without a uuid aren't visualized anywhere (e.g. the root Program node of a VisualInterpreter, or polyfill code)
+        if (state.uuid === undefined) continue;
+        for (const nodeEl of findNodeElems(view.root, state.uuid)) {
+            newActive.add(nodeEl);
+        }
+    }
 
     // The top node is the activeNode (top of preStepStack when the step began)
-    const topUUID = activeNode ? activeNode.uuid : null;
+    const newTop = new Set();
+    if (activeNode && activeNode.uuid !== undefined) {
+        for (const nodeEl of findNodeElems(view.root, activeNode.uuid)) {
+            newTop.add(nodeEl);
+        }
+    }
 
     const animationPromises = [];
+    const activationPromises = new Map(); // nodeEl -> animation promise, for nodes being activated in this step
 
-    // Remove any tooltips from previous steps first
-    removeCodeTooltip(codeElem);
-
-    // Get all ast-node spans in codeElem
-    const allNodes = codeElem.querySelectorAll('.ast-node');
-
-    for(let nodeEl of allNodes) {
-        const uuid = nodeEl.dataset.uuid;
-        const wasActive = nodeEl.classList.contains('interpreting');
-        const shouldBeActive = newActiveUUIDs.has(uuid);
-        const shouldBeTop = uuid === topUUID;
-
-        let nodeAnimationPromise = null;
-
-        // Handle activation/deactivation
-        if(shouldBeActive && !wasActive) {
-            // Activate this node
-            nodeAnimationPromise = animateNode(nodeEl, duration, true, 'interpreting');
-            animationPromises.push(nodeAnimationPromise);
-        } else if(!shouldBeActive && wasActive) {
-            // Deactivate this node
-            //nodeEl.classList.remove('top'); // TODO: is this necessary or will it always be handled by logic below?
-            animationPromises.push(animateNode(nodeEl, duration, false, 'interpreting'));
+    // Deactivate nodes that this view had active, but which are no longer active
+    for (const nodeEl of view.active) {
+        if (!newActive.has(nodeEl) && nodeEl.classList.contains('interpreting')) {
+            animationPromises.push(animateNode(nodeEl, durationFor(nodeEl, duration), false, 'interpreting'));
         }
+    }
+    // Activate newly active nodes
+    for (const nodeEl of newActive) {
+        if (!nodeEl.classList.contains('interpreting')) {
+            const activation = animateNode(nodeEl, durationFor(nodeEl, duration), true, 'interpreting');
+            activationPromises.set(nodeEl, activation);
+            animationPromises.push(activation);
+        }
+    }
+    view.active = newActive;
 
-        // Handle 'top' class separately (can change even if activation state doesn't)
-        if(shouldBeTop) {
-            nodeEl.classList.add('top');
-
-            if(stepResult.hasSideEffect){
-                nodeEl.classList.add('side-effect');
-            }
-            if(stepResult.producedValue !== null && stepResult.producedValue !== undefined) {
-                nodeEl.classList.add('has-value');
-            }
-
-            // Show tooltip for the top node (unless animating too fast for it to be relevant)
-            if(duration >= 200) {
-                let tooltip = null;
-                if (exception) {
-                    tooltip = showCodeTooltip(nodeEl, codeElem, exception.message, 'runtime-error');
-                } else if (producedValue !== undefined && producedValue !== null) {
-                    // Format the value for display
-                    let formattedValue = formatInterpreterValue(producedValue);
-                    tooltip = showCodeTooltip(nodeEl, codeElem, formattedValue, 'value');
-                }
-
-                // If we have a tooltip and the node is being activated (animating),
-                // track its position throughout the animation
-                if (tooltip && nodeAnimationPromise) {
-                    trackTooltipToNode(tooltip, nodeEl, codeElem, nodeAnimationPromise);
-                }
-                // Note: If node was already active (no animation), it's already at
-                // its "raised" position, so initial positioning is correct
-            }
-        } else {
-            // This is not a top node - remove all classes associated with styling top-level "active" node
+    // Handle 'top' class separately (can change even if activation state doesn't)
+    for (const nodeEl of view.top) {
+        if (!newTop.has(nodeEl)) {
+            // No longer a top node - remove all classes associated with styling top-level "active" node
             nodeEl.classList.remove('top', 'side-effect', 'has-value');
         }
     }
+    for (const nodeEl of newTop) {
+        nodeEl.classList.add('top');
 
-    // If no top node, remove any existing tooltip (should probably never happen)
-    if(!topUUID) {
-        removeCodeTooltip(codeElem);
+        if(stepResult.hasSideEffect){
+            nodeEl.classList.add('side-effect');
+        }
+        if(producedValue !== null && producedValue !== undefined) {
+            nodeEl.classList.add('has-value');
+        }
+
+        // Show tooltip for the top node (unless animating too fast for it to be relevant, or not visible at all)
+        if(durationFor(nodeEl, duration) >= 200) {
+            const wrapper = nodeEl.closest('.code-wrapper');
+            let tooltip = null;
+            if (exception) {
+                tooltip = showCodeTooltip(nodeEl, wrapper, exception.message, 'runtime-error');
+            } else if (producedValue !== undefined && producedValue !== null) {
+                // Format the value for display
+                let formattedValue = formatInterpreterValue(producedValue);
+                tooltip = showCodeTooltip(nodeEl, wrapper, formattedValue, 'value');
+            }
+            if (tooltip) {
+                view.wrappers.add(wrapper);
+            }
+
+            // If we have a tooltip and the node is being activated (animating),
+            // track its position throughout the animation
+            if (tooltip && activationPromises.has(nodeEl)) {
+                trackTooltipToNode(tooltip, nodeEl, wrapper, activationPromises.get(nodeEl));
+            }
+            // Note: If node was already active (no animation), it's already at
+            // its "raised" position, so initial positioning is correct
+        }
     }
+    view.top = newTop;
 
     // Wait for all animations to complete, then resolve with the result
     return Promise.all(animationPromises).then(() => stepResult);
@@ -950,11 +1106,13 @@ function formatInterpreterValue(value) {
 /**
  * Create a trace slider element for navigating through an execution trace
  * @param {Array} executionTrace - The execution trace from interpretCode
- * @param {Element} codeElem - The code element to animate
+ * @param {Element} root - Element within which to look for the visualized code nodes (defaults to the whole document,
+ *                          since a trace may touch several snippets that are displayed in different places)
  * @returns {Element} The trace slider element
  */
 // TODO: take in starting slider value and/or default to beginning? or is end good?
-function createTraceSlider(executionTrace, codeElem) {
+function createTraceSlider(executionTrace, root=document) {
+    const view = createTraceView(root);
     // Create the slider container
     const sliderContainer = document.createElement('div');
     sliderContainer.className = 'trace-slider-container';
@@ -1002,7 +1160,7 @@ function createTraceSlider(executionTrace, codeElem) {
         updateSliderDisplay();
 
         // Animate to this state
-        return animateInterpreterState(executionTrace[stepIndex], codeElem, duration);
+        return animateInterpreterState(executionTrace[stepIndex], view, duration);
     }
 
     /**
@@ -1088,7 +1246,7 @@ function createTraceSlider(executionTrace, codeElem) {
 
     // Store trace data and state on the container
     sliderContainer.executionTrace = executionTrace;
-    sliderContainer.codeElem = codeElem;
+    sliderContainer.traceView = view;
     sliderContainer.jumpToStep = jumpToStep;
     sliderContainer.togglePlayback = togglePlayback;
 

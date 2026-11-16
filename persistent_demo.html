@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <title>Persistent Interpreter Demo</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/ace/1.4.12/ace.js"></script>
+    <!-- Load js-interpreter FIRST, then override its acorn version with the modern acorn version that has a CDN and can be used with the modern acorn-loose.
+         We then use the modern acorn but specify that we are parsing ecma version 5, which is what JS-interpreter expects.
+         This should be fine, nothing can go wrong.-->
+    <script src="https://cdn.jsdelivr.net/npm/js-interpreter/lib/js-interpreter.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/acorn@8.14.0/dist/acorn.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/acorn-loose@8.4.0/dist/acorn-loose.min.js"></script>
+    <script src="visualize.js"></script>
+    <link rel="stylesheet" href="visualize.css">
+    <style>
+        .columns { display: flex; gap: 30px; align-items: flex-start; }
+        .column { flex: 1; min-width: 0; }
+        .log-entry { border-top: 1px solid #ccc; padding: 6px 0; }
+        .log-entry pre { margin: 4px 0; }
+        .log-result { font-family: monospace; color: #555; }
+        .log-result.error { color: #b00; }
+    </style>
+</head>
+<body>
+    <h1>Persistent Interpreter Demo</h1>
+    <p>
+        Everything on this page runs in one shared <code>VisualInterpreter</code>, so state persists between runs:
+        functions and variables from the definitions stay available to each call, and each call gets its own execution trace.
+        A call's trace also steps through the definitions it uses, and its slider replays both.
+    </p>
+    <p>
+        Hide the parsed definitions to see visibility-driven animation: steps in code that isn't visible run instantly.
+        Re-running the definitions redefines the functions (and also re-runs <code>var visits = 0</code>).
+        Sliders from older calls can't animate the old definitions any more, because those nodes are gone.
+    </p>
+    <div class="columns">
+        <div class="column">
+            <h2>Definitions</h2>
+            <div id="defs-editor"></div>
+            <div>
+                <button id="run-defs" onclick="runDefinitions()">Parse &amp; run definitions</button>
+                <label><input type="checkbox" id="show-defs" checked onchange="toggleDefinitions()"> show parsed definitions</label>
+            </div>
+            <pre id="defs-viz"></pre>
+        </div>
+        <div class="column">
+            <h2>Calls</h2>
+            <div id="call-editor"></div>
+            <div>
+                <button id="run-call" onclick="runCall()">Parse &amp; run call</button>
+                <button id="reset" onclick="resetInterpreter()">Reset interpreter</button>
+            </div>
+            <div id="log"></div>
+        </div>
+    </div>
+
+    <script>
+        function makeEditor(id, code) {
+            const editor = ace.edit(document.getElementById(id), { minLines: 3, maxLines: 25 });
+            editor.session.setMode('ace/mode/javascript');
+            editor.setValue(code.trim(), -1);
+            return editor;
+        }
+
+        const defsEditor = makeEditor('defs-editor', `
+var visits = 0;
+
+function greet(name) {
+    visits = visits + 1;
+    return shout("hello, " + name) + " (visit #" + visits + ")";
+}
+
+function shout(text) {
+    return text.toUpperCase() + "!";
+}`);
+
+        const callEditor = makeEditor('call-editor', `greet("wizard");`);
+
+        let visualInterpreter = new VisualInterpreter();
+
+        async function runDefinitions() {
+            const parsed = parseIntoHTML(defsEditor.getValue());
+            const defsViz = document.getElementById('defs-viz');
+            defsViz.innerHTML = parsed.html;
+            await animateParse(defsViz.children[0]);
+            if (!parsed.parse_success) return;
+            await visualInterpreter.run(parsed, { animTime: 300 });
+        }
+
+        async function runCall() {
+            const entry = document.createElement('div');
+            entry.className = 'log-entry';
+            entry.innerHTML = '<pre></pre><div class="log-result"></div>';
+            document.getElementById('log').appendChild(entry);
+
+            const parsed = parseIntoHTML(callEditor.getValue());
+            const callViz = entry.querySelector('pre');
+            callViz.innerHTML = parsed.html;
+            await animateParse(callViz.children[0]);
+            if (!parsed.parse_success) return;
+
+            const result = await visualInterpreter.run(parsed, { animTime: 300 });
+
+            const resultElem = entry.querySelector('.log-result');
+            if (result.exception) {
+                resultElem.classList.add('error');
+                resultElem.textContent = 'Error: ' + result.exception.message;
+            } else {
+                resultElem.textContent = '→ ' + formatInterpreterValue(result.value);
+            }
+            entry.appendChild(createTraceSlider(result.executionTrace.filter(getTraceStepFilter())));
+        }
+
+        function toggleDefinitions() {
+            document.getElementById('defs-viz').hidden = !document.getElementById('show-defs').checked;
+        }
+
+        function resetInterpreter() {
+            visualInterpreter = new VisualInterpreter();
+            document.getElementById('defs-viz').innerHTML = '';
+            document.getElementById('log').innerHTML = '';
+        }
+    </script>
+</body>
+</html>
